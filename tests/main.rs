@@ -18,6 +18,77 @@ fn test_connect() -> Result<()> {
 }
 
 #[test]
+fn test_files_outlive_client() -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    dotenv::from_filename(".env").ok();
+    if env::var("HDRS_TEST").unwrap_or_default() != "on" {
+        return Ok(());
+    }
+
+    let name_node = env::var("HDRS_NAMENODE")?;
+    let work_dir = env::var("HDRS_WORKDIR").unwrap_or_default();
+    let path = format!("{work_dir}{}", uuid::Uuid::new_v4());
+
+    let client = ClientBuilder::new(&name_node).connect()?;
+    let peer = ClientBuilder::new(&name_node).connect()?;
+    let mut options = client.open_file();
+    drop(client);
+
+    let mut writer = options.clone().create(true).write(true).open(&path)?;
+    writer.write_all(b"hello world")?;
+    writer.try_close()?;
+
+    let mut reader = options.read(true).open(&path)?;
+    drop(options);
+    assert_eq!(reader.seek(SeekFrom::End(-5))?, 6);
+    let mut tail = Vec::new();
+    reader.read_to_end(&mut tail)?;
+    assert_eq!(tail, b"world");
+    drop(reader);
+
+    assert_eq!(peer.metadata(&path)?.len(), 11);
+    peer.remove_file(&path)?;
+    Ok(())
+}
+
+#[cfg(feature = "async_file")]
+#[tokio::test]
+async fn test_async_file_outlives_client() -> Result<()> {
+    use futures::AsyncWriteExt;
+    use std::io::Read;
+
+    dotenv::from_filename(".env").ok();
+    if env::var("HDRS_TEST").unwrap_or_default() != "on" {
+        return Ok(());
+    }
+
+    let name_node = env::var("HDRS_NAMENODE")?;
+    let work_dir = env::var("HDRS_WORKDIR").unwrap_or_default();
+    let path = format!("{work_dir}{}", uuid::Uuid::new_v4());
+
+    let client = ClientBuilder::new(&name_node).connect()?;
+    let peer = ClientBuilder::new(&name_node).connect()?;
+    let mut options = client.open_file();
+    drop(client);
+
+    let mut writer = options.create(true).write(true).async_open(&path).await?;
+    drop(options);
+    writer.write_all(b"hello world").await?;
+    writer.close().await?;
+    drop(writer);
+
+    let mut contents = Vec::new();
+    peer.open_file()
+        .read(true)
+        .open(&path)?
+        .read_to_end(&mut contents)?;
+    assert_eq!(contents, b"hello world");
+    peer.remove_file(&path)?;
+    Ok(())
+}
+
+#[test]
 fn test_mkdir() -> Result<()> {
     let _ = env_logger::try_init();
     dotenv::from_filename(".env").ok();

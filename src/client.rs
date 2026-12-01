@@ -1,28 +1,19 @@
 use std::ffi::CString;
 use std::io;
-use std::mem::MaybeUninit;
+use std::sync::Arc;
 
 use errno::{set_errno, Errno};
 use hdfs_sys::*;
-use log::debug;
+use log::{debug, warn};
 
 use crate::metadata::Metadata;
 use crate::{OpenOptions, Readdir};
 
-/// Client holds the underlying connection to hdfs clusters.
+/// A connection to an HDFS cluster.
 ///
-/// The connection will be disconnected while `Drop`, so their is no need to terminate it manually.
-///
-/// # Note
-///
-/// Hadoop will have it's own filesystem logic which may return the same filesystem instance while
-/// `hdfsConnect`. If we call `hdfsDisconnect`, all clients that hold this filesystem instance will
-/// meet `java.io.IOException: Filesystem closed` during I/O operations.
-///
-/// So it's better for us to not call `hdfsDisconnect` manually.
-/// Aka, don't implement `Drop` to disconnect the connection.
-///
-/// Reference: [IOException: Filesystem closed exception when running oozie workflo](https://stackoverflow.com/questions/23779186/ioexception-filesystem-closed-exception-when-running-oozie-workflow)
+/// Each successful connect creates an independent Hadoop `FileSystem` instance.
+/// The connection stays open while the client, its open options, or its files
+/// are alive.
 ///
 /// # Examples
 ///
@@ -36,7 +27,47 @@ use crate::{OpenOptions, Readdir};
 /// ```
 #[derive(Debug)]
 pub struct Client {
-    fs: hdfsFS,
+    fs: Arc<FileSystem>,
+}
+
+/// Owns the JNI global reference returned by a successful force-new connect.
+#[derive(Debug)]
+pub(crate) struct FileSystem(hdfsFS);
+
+// libhdfs supports using the same hdfsFS handle from multiple threads.
+unsafe impl Send for FileSystem {}
+unsafe impl Sync for FileSystem {}
+
+impl FileSystem {
+    pub(crate) fn as_raw(&self) -> hdfsFS {
+        self.0
+    }
+
+    pub(crate) fn metadata(&self, path: &str) -> io::Result<Metadata> {
+        set_errno(Errno(0));
+
+        let path = CString::new(path)?;
+        let info = unsafe { hdfsGetPathInfo(self.as_raw(), path.as_ptr()) };
+        if info.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+
+        let metadata = unsafe { Metadata::from(*info) };
+        unsafe { hdfsFreeFileInfo(info, 1) };
+        Ok(metadata)
+    }
+}
+
+impl Drop for FileSystem {
+    fn drop(&mut self) {
+        // libhdfs releases the JNI reference even if Java FileSystem.close fails.
+        if unsafe { hdfsDisconnect(self.0) } != 0 {
+            warn!(
+                "failed to disconnect HDFS client: {}",
+                io::Error::last_os_error()
+            );
+        }
+    }
 }
 
 /// The builder of connecting to hdfs clusters.
@@ -131,8 +162,7 @@ impl ClientBuilder {
     /// Later calls override earlier calls for the same key. Distinct keys are all
     /// applied.
     ///
-    /// Connect uses Hadoop's cached `FileSystem` for the target URI. A later
-    /// connect does not guarantee that these keys are applied again.
+    /// Each connect applies these settings to its own Hadoop `FileSystem` instance.
     ///
     /// Useful when the process has no core-site.xml/hdfs-site.xml on its classpath,
     /// e.g. to supply HA nameservice definitions programmatically.
@@ -167,68 +197,69 @@ impl ClientBuilder {
 
         debug!("connect name node {}", self.name_node);
 
-        let fs = {
-            let builder = unsafe { hdfsNewBuilder() };
+        // Validate and retain the strings before allocating the builder, which
+        // borrows them until hdfsBuilderConnect consumes it.
+        let name_node = CString::new(self.name_node.as_bytes())?;
+        let user = self.user.map(CString::new).transpose()?;
+        let ticket_cache_path = self
+            .kerberos_ticket_cache_path
+            .map(CString::new)
+            .transpose()?;
+        let config_pairs = self
+            .config
+            .iter()
+            .map(|(key, value)| {
+                Ok((
+                    CString::new(key.as_bytes())?,
+                    CString::new(value.as_bytes())?,
+                ))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
 
-            let name_node = CString::new(self.name_node.as_bytes())?;
-            let mut user = MaybeUninit::uninit();
-            let mut ticket_cache_path = MaybeUninit::uninit();
+        let builder = unsafe { hdfsNewBuilder() };
+        if builder.is_null() {
+            return Err(io::Error::last_os_error());
+        }
 
-            unsafe { hdfsBuilderSetNameNode(builder, name_node.as_ptr()) };
+        let fs = unsafe {
+            // Disconnecting a cached FileSystem would also close its live peers.
+            hdfsBuilderSetForceNewInstance(builder);
+            hdfsBuilderSetNameNode(builder, name_node.as_ptr());
+            if let Some(user) = &user {
+                hdfsBuilderSetUserName(builder, user.as_ptr());
+            }
+            if let Some(ticket_cache_path) = &ticket_cache_path {
+                hdfsBuilderSetKerbTicketCachePath(builder, ticket_cache_path.as_ptr());
+            }
 
-            if let Some(v) = self.user {
-                user.write(CString::new(v)?);
-                unsafe {
-                    hdfsBuilderSetUserName(builder, user.assume_init_ref().as_ptr());
+            // libhdfs prepends options. Insert them in reverse order so the
+            // last with_config for a key is the last value applied.
+            for (key, value) in config_pairs.iter().rev() {
+                let error_code = hdfsBuilderConfSetStr(builder, key.as_ptr(), value.as_ptr());
+                if error_code != 0 {
+                    hdfsFreeBuilder(builder);
+                    return Err(io::Error::from_raw_os_error(error_code.abs()));
                 }
             }
 
-            if let Some(v) = self.kerberos_ticket_cache_path {
-                ticket_cache_path.write(CString::new(v)?);
-                unsafe {
-                    hdfsBuilderSetKerbTicketCachePath(
-                        builder,
-                        ticket_cache_path.assume_init_ref().as_ptr(),
-                    );
-                }
-            }
-
-            let config_pairs = self
-                .config
-                .iter()
-                .map(|(k, v)| Ok((CString::new(k.as_bytes())?, CString::new(v.as_bytes())?)))
-                .collect::<io::Result<Vec<_>>>()?;
-            // libhdfs prepends each option and Configuration.set keeps the last
-            // write, so walk the recorded pairs backwards. The last with_config
-            // for a key is then the last value applied.
-            for (k, v) in config_pairs.iter().rev() {
-                unsafe {
-                    hdfsBuilderConfSetStr(builder, k.as_ptr(), v.as_ptr());
-                }
-            }
-
-            unsafe { hdfsBuilderConnect(builder) }
+            hdfsBuilderConnect(builder)
         };
-
         if fs.is_null() {
             return Err(io::Error::last_os_error());
         }
 
+        let client = Client {
+            fs: Arc::new(FileSystem(fs)),
+        };
         debug!("name node {} connected", self.name_node);
-        Ok(Client::new(fs))
+        Ok(client)
     }
 }
 
-/// HDFS's client handle is thread safe.
-unsafe impl Send for Client {}
-unsafe impl Sync for Client {}
-
 impl Client {
-    pub(crate) fn new(fs: hdfsFS) -> Self {
-        Self { fs }
-    }
-
     /// Open will create a stream builder for later IO operations.
+    ///
+    /// The returned options keep the connection alive after the client is dropped.
     ///
     /// # Examples
     ///
@@ -242,7 +273,7 @@ impl Client {
     /// let open_options = fs.open_file();
     /// ```
     pub fn open_file(&self) -> OpenOptions {
-        OpenOptions::new(self.fs)
+        OpenOptions::new(Arc::clone(&self.fs))
     }
 
     /// Delete a file.
@@ -263,7 +294,7 @@ impl Client {
 
         let n = unsafe {
             let p = CString::new(path)?;
-            hdfsDelete(self.fs, p.as_ptr(), false.into())
+            hdfsDelete(self.fs.as_raw(), p.as_ptr(), false.into())
         };
 
         if n == -1 {
@@ -295,7 +326,7 @@ impl Client {
         let n = {
             let old_path = CString::new(old_path)?;
             let new_path = CString::new(new_path)?;
-            unsafe { hdfsRename(self.fs, old_path.as_ptr(), new_path.as_ptr()) }
+            unsafe { hdfsRename(self.fs.as_raw(), old_path.as_ptr(), new_path.as_ptr()) }
         };
 
         if n == -1 {
@@ -328,7 +359,8 @@ impl Client {
         let n = {
             let src_path = CString::new(src_path)?;
             let dst_path = CString::new(dst_path)?;
-            unsafe { hdfsCopy(self.fs, src_path.as_ptr(), self.fs, dst_path.as_ptr()) }
+            let fs = self.fs.as_raw();
+            unsafe { hdfsCopy(fs, src_path.as_ptr(), fs, dst_path.as_ptr()) }
         };
 
         if n == -1 {
@@ -357,7 +389,7 @@ impl Client {
 
         let n = unsafe {
             let p = CString::new(path)?;
-            hdfsDelete(self.fs, p.as_ptr(), false.into())
+            hdfsDelete(self.fs.as_raw(), p.as_ptr(), false.into())
         };
 
         if n == -1 {
@@ -386,7 +418,7 @@ impl Client {
 
         let n = unsafe {
             let p = CString::new(path)?;
-            hdfsDelete(self.fs, p.as_ptr(), true.into())
+            hdfsDelete(self.fs.as_raw(), p.as_ptr(), true.into())
         };
 
         if n == -1 {
@@ -429,24 +461,7 @@ impl Client {
     /// assert_eq!(fi.unwrap_err().kind(), io::ErrorKind::NotFound)
     /// ```
     pub fn metadata(&self, path: &str) -> io::Result<Metadata> {
-        set_errno(Errno(0));
-
-        let hfi = unsafe {
-            let p = CString::new(path)?;
-            hdfsGetPathInfo(self.fs, p.as_ptr())
-        };
-
-        if hfi.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-
-        // Safety: hfi must be valid
-        let fi = unsafe { Metadata::from(*hfi) };
-
-        // Make sure hfi has been freed.
-        unsafe { hdfsFreeFileInfo(hfi, 1) };
-
-        Ok(fi)
+        self.fs.metadata(path)
     }
 
     /// readdir will read file entries from a file.
@@ -468,7 +483,7 @@ impl Client {
         let mut entries = 0;
         let hfis = unsafe {
             let p = CString::new(path)?;
-            hdfsListDirectory(self.fs, p.as_ptr(), &mut entries)
+            hdfsListDirectory(self.fs.as_raw(), p.as_ptr(), &mut entries)
         };
 
         // hfis will be NULL on error or empty directory.
@@ -518,7 +533,7 @@ impl Client {
     pub fn create_dir(&self, path: &str) -> io::Result<()> {
         let n = unsafe {
             let p = CString::new(path)?;
-            hdfsCreateDirectory(self.fs, p.as_ptr())
+            hdfsCreateDirectory(self.fs.as_raw(), p.as_ptr())
         };
 
         if n == -1 {
@@ -544,7 +559,7 @@ mod tests {
         let fs = ClientBuilder::new("default")
             .connect()
             .expect("init success");
-        assert!(!fs.fs.is_null())
+        assert!(!fs.fs.as_raw().is_null())
     }
 
     #[test]
