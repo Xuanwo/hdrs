@@ -1097,3 +1097,194 @@ fn test_truncate_file() -> Result<()> {
     fs.remove_file(&path)?;
     Ok(())
 }
+
+fn zero_copy_client() -> Result<hdrs::Client> {
+    let name_node = env::var("HDRS_NAMENODE")?;
+    let mut builder =
+        ClientBuilder::new(&name_node).with_config("dfs.client.read.shortcircuit", "true");
+    if let Ok(socket) = env::var("HDRS_ZERO_COPY_SOCKET") {
+        builder = builder.with_config("dfs.domain.socket.path", &socket);
+    }
+    Ok(builder.connect()?)
+}
+
+#[test]
+fn test_zero_copy_read() -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let _ = env_logger::try_init();
+    dotenv::from_filename(".env").ok();
+
+    if env::var("HDRS_ZERO_COPY_TEST").unwrap_or_default() != "on" {
+        return Ok(());
+    }
+
+    let path = env::var("HDRS_ZERO_COPY_PATH")?;
+    let fs = zero_copy_client()?;
+
+    // The fixture creates and caches this file before the test runs. Read it
+    // through ordinary reads first so the comparison does not use the
+    // zero-copy path as its own reference.
+    let content = {
+        let mut reader = fs.open_file().read(true).open(&path)?;
+        let mut content = Vec::new();
+        reader.read_to_end(&mut content)?;
+        content
+    };
+    assert!(!content.is_empty(), "zero-copy fixture must not be empty");
+
+    let mut reader = fs.open_file().read(true).open(&path)?;
+    let max_len = 1024 * 1024;
+    let mut collected = Vec::with_capacity(content.len());
+    let mut reads = 0;
+
+    loop {
+        let buffer = reader.read_zero_copy(max_len)?;
+        if buffer.is_empty() {
+            break;
+        }
+        assert!(buffer.len() <= max_len);
+        collected.extend_from_slice(&buffer);
+        drop(buffer);
+        reads += 1;
+
+        if reads == 1 {
+            // Ordinary reads stay usable after a zero-copy buffer is released,
+            // and the native stream position advanced past that buffer.
+            let mut ordinary = [0_u8; 17];
+            reader.read_exact(&mut ordinary)?;
+            assert_eq!(
+                ordinary.as_slice(),
+                &content[collected.len()..collected.len() + 17]
+            );
+            collected.extend_from_slice(&ordinary);
+        }
+    }
+
+    assert!(reads > 1, "zero-copy fixture must span multiple buffers");
+    assert_eq!(collected, content);
+
+    // EOF remains observable through both APIs, and an empty zero-copy buffer
+    // can be released repeatedly without disturbing the stream.
+    assert!(reader.read_zero_copy(max_len)?.is_empty());
+    let mut tail = [0_u8; 16];
+    assert_eq!(reader.read(&mut tail)?, 0);
+
+    // Ordinary reads from the start are unchanged.
+    reader.seek(SeekFrom::Start(0))?;
+    let mut ordinary = Vec::new();
+    reader.read_to_end(&mut ordinary)?;
+    assert_eq!(ordinary, content);
+
+    drop(reader);
+    Ok(())
+}
+
+#[test]
+fn test_zero_copy_uncached_is_unsupported() -> Result<()> {
+    use std::io::{Read, Write};
+
+    let _ = env_logger::try_init();
+    dotenv::from_filename(".env").ok();
+
+    if env::var("HDRS_ZERO_COPY_TEST").unwrap_or_default() != "on" {
+        return Ok(());
+    }
+
+    let fs = zero_copy_client()?;
+    let work_dir = env::var("HDRS_WORKDIR").unwrap_or_default();
+    let path = format!("{work_dir}{}", uuid::Uuid::new_v4());
+
+    {
+        let mut writer = fs.open_file().create(true).write(true).open(&path)?;
+        writer.write_all(b"not cached, so no checksum-safe direct buffer")?;
+        writer.try_close()?;
+    }
+
+    let mut reader = fs.open_file().read(true).open(&path)?;
+    let err = reader.read_zero_copy(1024).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+
+    // The failed zero-copy attempt must not consume data or break ordinary
+    // reads.
+    let mut content = Vec::new();
+    reader.read_to_end(&mut content)?;
+    assert_eq!(content, b"not cached, so no checksum-safe direct buffer");
+
+    drop(reader);
+    fs.remove_file(&path)?;
+    Ok(())
+}
+
+#[test]
+fn test_zero_copy_empty_file() -> Result<()> {
+    use std::io::Read;
+
+    let _ = env_logger::try_init();
+    dotenv::from_filename(".env").ok();
+
+    if env::var("HDRS_ZERO_COPY_TEST").unwrap_or_default() != "on" {
+        return Ok(());
+    }
+
+    let fs = zero_copy_client()?;
+    let work_dir = env::var("HDRS_WORKDIR").unwrap_or_default();
+    let path = format!("{work_dir}{}", uuid::Uuid::new_v4());
+
+    fs.open_file()
+        .create(true)
+        .write(true)
+        .open(&path)?
+        .try_close()?;
+
+    let mut reader = fs.open_file().read(true).open(&path)?;
+    let buffer = reader.read_zero_copy(1024)?;
+    assert!(buffer.is_empty());
+    drop(buffer);
+
+    let mut content = Vec::new();
+    assert_eq!(reader.read_to_end(&mut content)?, 0);
+
+    drop(reader);
+    fs.remove_file(&path)?;
+    Ok(())
+}
+
+#[test]
+fn test_zero_copy_unsupported() -> Result<()> {
+    use std::io::{Read, Write};
+
+    let _ = env_logger::try_init();
+    dotenv::from_filename(".env").ok();
+
+    if env::var("HDRS_TEST").unwrap_or_default() != "on" {
+        return Ok(());
+    }
+
+    // A local file stream has no direct-buffer read support. The call must
+    // report Unsupported instead of using a ByteBufferPool fallback.
+    let fs = ClientBuilder::new("file:///").connect()?;
+    let path = format!("/tmp/hdrs-zero-copy-{}", uuid::Uuid::new_v4());
+
+    {
+        let mut writer = fs.open_file().create(true).write(true).open(&path)?;
+        writer.write_all(b"zero copy is unavailable here")?;
+        writer.try_close()?;
+    }
+
+    let mut reader = fs.open_file().read(true).open(&path)?;
+
+    let err = reader.read_zero_copy(0).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+    let err = reader.read_zero_copy(64).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+
+    let mut content = Vec::new();
+    reader.read_to_end(&mut content)?;
+    assert_eq!(content, b"zero copy is unavailable here");
+
+    drop(reader);
+    fs.remove_file(&path)?;
+    Ok(())
+}

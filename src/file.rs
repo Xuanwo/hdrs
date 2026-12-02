@@ -1,5 +1,7 @@
+use std::fmt;
 use std::io::{Error, ErrorKind, Read, Result, Seek, SeekFrom, Write};
 use std::ptr;
+use std::slice;
 use std::sync::Arc;
 
 use hdfs_sys::*;
@@ -95,6 +97,104 @@ impl File {
         Ok(n)
     }
 
+    /// Reads up to `max_len` bytes at the current position without copying the
+    /// data out of Hadoop's direct buffer.
+    ///
+    /// The returned buffer borrows the file. You cannot close, seek, write, or
+    /// mutably borrow the file until the buffer is dropped. Dropping the buffer
+    /// releases the native zero-copy buffer exactly once, including the empty
+    /// buffer that Hadoop returns at end of file.
+    ///
+    /// A zero-length result means the file reached end of file. `max_len` must
+    /// be greater than zero and is capped at 1 GiB, matching ordinary reads.
+    ///
+    /// # Checksums and fallback
+    ///
+    /// Checksum verification stays enabled. Hadoop therefore only returns a
+    /// direct buffer when it can keep checksums valid, which normally requires
+    /// a short-circuit local read with an anchored block. When direct reads are
+    /// unavailable, this returns [`ErrorKind::Unsupported`]; it does not fall
+    /// back to a `ByteBufferPool` or copy the data.
+    ///
+    /// This is a synchronous, sequential read. Seek before calling it to read
+    /// from another offset. There is no positioned or asynchronous variant.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidInput`] when `max_len` is zero and
+    /// [`ErrorKind::Unsupported`] when Hadoop cannot provide a zero-copy direct
+    /// buffer. Other native read failures are returned as operating-system
+    /// errors.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use hdrs::ClientBuilder;
+    ///
+    /// # fn main() -> std::io::Result<()> {
+    /// let fs = ClientBuilder::new("default").connect()?;
+    /// let mut f = fs.open_file().read(true).open("/tmp/hello.txt")?;
+    ///
+    /// loop {
+    ///     let buffer = f.read_zero_copy(1024 * 1024)?;
+    ///     if buffer.is_empty() {
+    ///         break;
+    ///     }
+    ///     println!("read {} bytes", buffer.len());
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use = "the returned buffer releases the native zero-copy read on drop"]
+    pub fn read_zero_copy(&mut self, max_len: usize) -> Result<ZeroCopyBuffer<'_>> {
+        if max_len == 0 {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "zero-copy read length must be greater than zero",
+            ));
+        }
+
+        let max_len = max_len.min(FILE_LIMIT) as i32;
+        // Leave skip-checksum at its default (false) and do not attach a
+        // ByteBufferPool. Hadoop must either return a checksum-safe direct
+        // buffer or report that direct reads are unavailable.
+        let options = unsafe { hadoopRzOptionsAlloc() };
+        if options.is_null() {
+            return Err(Error::last_os_error());
+        }
+
+        let raw = unsafe { hadoopReadZero(self.f, options, max_len) };
+        // The options only describe this read. The returned buffer owns its
+        // native byte buffer independently.
+        unsafe { hadoopRzOptionsFree(options) };
+
+        if raw.is_null() {
+            return Err(map_zero_copy_error(Error::last_os_error()));
+        }
+
+        let len = unsafe { hadoopRzBufferLength(raw) };
+        let ptr = unsafe { hadoopRzBufferGet(raw) };
+        let data = match usize::try_from(len) {
+            Ok(0) => &[],
+            Ok(len) if !ptr.is_null() => unsafe { slice::from_raw_parts(ptr.cast::<u8>(), len) },
+            _ => {
+                // A buffer that claims data without an address cannot be
+                // exposed safely. Release it before reporting the failure.
+                unsafe { hadoopRzBufferFree(self.f, raw) };
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "HDFS returned an invalid zero-copy buffer",
+                ));
+            }
+        };
+
+        Ok(ZeroCopyBuffer {
+            file: self,
+            raw,
+            data,
+        })
+    }
+
     pub fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize> {
         let n = unsafe {
             hdfsPread(
@@ -127,6 +227,59 @@ impl File {
         } else {
             Err(Error::last_os_error())
         }
+    }
+}
+
+/// A direct buffer returned by [`File::read_zero_copy`].
+///
+/// The buffer borrows its [`File`] and releases the native zero-copy buffer
+/// when dropped. It cannot be cloned, so the native buffer is released exactly
+/// once.
+pub struct ZeroCopyBuffer<'a> {
+    file: &'a File,
+    raw: *mut hadoopRzBuffer,
+    data: &'a [u8],
+}
+
+impl fmt::Debug for ZeroCopyBuffer<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ZeroCopyBuffer")
+            .field("path", &self.file.path)
+            .field("len", &self.data.len())
+            .finish()
+    }
+}
+
+impl std::ops::Deref for ZeroCopyBuffer<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.data
+    }
+}
+
+impl AsRef<[u8]> for ZeroCopyBuffer<'_> {
+    fn as_ref(&self) -> &[u8] {
+        self.data
+    }
+}
+
+impl Drop for ZeroCopyBuffer<'_> {
+    fn drop(&mut self) {
+        unsafe { hadoopRzBufferFree(self.file.f, self.raw) };
+    }
+}
+
+fn map_zero_copy_error(error: Error) -> Error {
+    match error.raw_os_error() {
+        Some(code)
+            if code == libc::EOPNOTSUPP
+                || code == libc::ENOTSUP
+                || code == libc::EPROTONOSUPPORT =>
+        {
+            Error::new(ErrorKind::Unsupported, error)
+        }
+        _ => error,
     }
 }
 
@@ -317,6 +470,18 @@ mod tests {
             .write("Hello, World!".as_bytes())
             .expect("write must success");
         assert_eq!(n, 13)
+    }
+
+    #[test]
+    fn test_zero_copy_error_mapping() {
+        for code in [libc::EOPNOTSUPP, libc::EPROTONOSUPPORT] {
+            let error = map_zero_copy_error(Error::from_raw_os_error(code));
+            assert_eq!(error.kind(), ErrorKind::Unsupported);
+        }
+
+        let error = map_zero_copy_error(Error::from_raw_os_error(libc::EIO));
+        assert_ne!(error.kind(), ErrorKind::Unsupported);
+        assert_eq!(error.raw_os_error(), Some(libc::EIO));
     }
 
     #[test]

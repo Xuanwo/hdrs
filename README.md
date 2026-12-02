@@ -30,6 +30,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+## Zero-copy reads
+
+`File::read_zero_copy` returns a buffer backed by a Hadoop direct buffer instead
+of copying the data into a caller-provided slice. The buffer borrows the file;
+dropping it releases the native zero-copy buffer. A zero-length buffer means end
+of file.
+
+Checksum verification stays enabled. Hadoop therefore only provides these
+buffers when it can keep checksums valid, which normally requires short-circuit
+local reads with the block cached in the DataNode's locked memory. When that is
+unavailable, `read_zero_copy` returns `io::ErrorKind::Unsupported`; it does not
+fall back to a copy. See the method documentation for the exact contract.
+
 ## Compiletime
 
 `hdrs` depends on [hdfs-sys](https://github.com/Xuanwo/hdfs-sys) which links `libjvm` to work.
