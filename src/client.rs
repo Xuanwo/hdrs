@@ -373,13 +373,24 @@ impl Client {
 
     /// Truncate a file to the given length.
     ///
-    /// Returns `true` if the file has been truncated to `length` and is
-    /// immediately available for further writes, or `false` if HDFS has
-    /// started a background recovery of the last block. In the latter case,
-    /// the caller must wait for recovery to finish before writing to the file
-    /// again.
+    /// Returns `true` when the truncation has completed and the file is
+    /// immediately available for further writes. Returns `false` while HDFS
+    /// still has to recover the last block. This includes a recovery that an
+    /// earlier call already started for the same target length, which keeps
+    /// returning `false` until recovery finishes.
     ///
-    /// Truncating to a larger length is an error.
+    /// `false` does not necessarily mean that the file still reports its old
+    /// length: HDFS updates the visible length before the last block finishes
+    /// recovering, in particular when it recovers the block using
+    /// copy-on-truncate. The reported file length is therefore not a
+    /// completion signal.
+    ///
+    /// The caller must wait for recovery to finish before updating the file
+    /// again. Hadoop exposes the completion state through
+    /// `DistributedFileSystem.isFileClosed`; hdrs does not wrap that API.
+    ///
+    /// Truncating to a larger length, or truncating a path that does not
+    /// exist, is an error.
     ///
     /// # Notes
     ///
@@ -389,13 +400,28 @@ impl Client {
     /// # Examples
     ///
     /// ```no_run
+    /// use std::io;
+    ///
     /// use hdrs::{Client, ClientBuilder};
     ///
-    /// let fs = ClientBuilder::new("default")
-    ///     .with_user("default")
-    ///     .connect()
-    ///     .expect("client connect succeed");
-    /// let _ = fs.truncate_file("/tmp/hello.txt", 5);
+    /// fn main() -> Result<(), Box<dyn std::error::Error>> {
+    ///     let fs = ClientBuilder::new("default")
+    ///         .with_user("default")
+    ///         .connect()?;
+    ///
+    ///     if !fs.truncate_file("/tmp/hello.txt", 5)? {
+    ///         // HDFS is still recovering the last block. The file may already
+    ///         // report the new length, but it is not ready for writes until
+    ///         // recovery finishes.
+    ///         return Err(io::Error::new(
+    ///             io::ErrorKind::WouldBlock,
+    ///             "HDFS is still recovering the truncated block",
+    ///         )
+    ///         .into());
+    ///     }
+    ///
+    ///     Ok(())
+    /// }
     /// ```
     #[cfg(feature = "hdfs_2_7")]
     pub fn truncate_file(&self, path: &str, length: u64) -> io::Result<bool> {
@@ -410,7 +436,7 @@ impl Client {
         let path = CString::new(path)?;
 
         // hdfsTruncateFile returns 1 if the truncation completed, 0 if a
-        // background block recovery was started, and -1 on error.
+        // background block recovery is still pending, and -1 on error.
         let n = unsafe { hdfsTruncateFile(self.fs.as_raw(), path.as_ptr(), length) };
 
         match n {
@@ -419,7 +445,7 @@ impl Client {
                 Ok(true)
             }
             0 => {
-                debug!("truncate file started background block recovery");
+                debug!("truncate file last block recovery pending");
                 Ok(false)
             }
             _ => Err(io::Error::last_os_error()),

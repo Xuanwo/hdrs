@@ -792,50 +792,59 @@ fn test_truncate_file() -> Result<()> {
     let fs = ClientBuilder::new(&name_node).connect()?;
     let path = format!("{work_dir}{}", uuid::Uuid::new_v4());
 
-    // Truncate and wait until HDFS either completes the call or finishes the
-    // background block recovery it started.
-    let truncate_and_wait = |length: u64| -> Result<()> {
-        let immediate = fs.truncate_file(&path, length)?;
-        debug!("truncate file to {length} returned immediate={immediate}");
-        if !immediate {
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while fs.metadata(&path)?.len() != length {
-                assert!(
-                    Instant::now() < deadline,
-                    "truncate to {length} did not finish within 30s"
-                );
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        }
-        assert_eq!(fs.metadata(&path)?.len(), length);
-        Ok(())
-    };
-
     let mut f = fs.open_file().create(true).write(true).open(&path)?;
     f.write_all(b"hello world")?;
     f.try_close()?;
     assert_eq!(fs.metadata(&path)?.len(), 11);
 
-    // Truncate to the middle of the only block.
-    truncate_and_wait(5)?;
-    let mut f = fs.open_file().read(true).open(&path)?;
-    let mut buf = String::new();
-    f.read_to_string(&mut buf)?;
-    assert_eq!(buf, "hello");
+    // 5 is inside the last block, so HDFS must start recovery before the file
+    // is ready for further writes.
+    assert!(
+        !fs.truncate_file(&path, 5)?,
+        "truncating inside the last block must require block recovery"
+    );
 
-    // Truncating to the current length is a no-op.
-    assert!(fs.truncate_file(&path, 5)?);
+    // HDFS updates the visible length before recovery finishes (for example
+    // with copy-on-truncate), so only the native recovery state is used to
+    // wait here: truncating to the same target reports `false` while recovery
+    // is pending, including a recovery that has already been started, and
+    // `true` once it has completed.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if fs.truncate_file(&path, 5)? {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "truncate recovery did not finish within 30s"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // The truncated length and contents are visible once recovery completes.
     assert_eq!(fs.metadata(&path)?.len(), 5);
+    {
+        let mut f = fs.open_file().read(true).open(&path)?;
+        let mut buf = String::new();
+        f.read_to_string(&mut buf)?;
+        assert_eq!(buf, "hello");
+    }
+
+    // Removing the remaining block does not need recovery.
+    assert!(fs.truncate_file(&path, 0)?);
+    assert_eq!(fs.metadata(&path)?.len(), 0);
+
+    // A reader reopened after truncating to zero sees EOF.
+    let mut f = fs.open_file().read(true).open(&path)?;
+    let mut buf = [0_u8; 1];
+    assert_eq!(f.read(&mut buf)?, 0);
 
     // Truncating to a larger length must fail with the native errno and
     // leave the file untouched.
-    let err = fs.truncate_file(&path, 6).unwrap_err();
+    let err = fs.truncate_file(&path, 1).unwrap_err();
     debug!("truncate to a larger length failed with {err:?}");
     assert!(err.raw_os_error().is_some(), "expected a native errno");
-    assert_eq!(fs.metadata(&path)?.len(), 5);
-
-    // Truncate to empty while keeping the file.
-    truncate_and_wait(0)?;
+    assert_eq!(fs.metadata(&path)?.len(), 0);
 
     // A path with an interior NUL is rejected before reaching HDFS.
     let err = fs.truncate_file("/tmp/invalid\0path", 0).unwrap_err();
