@@ -49,7 +49,7 @@ jobs:
             exit 1
           fi
 
-      # Pinned to v1.0.5. This job mints the crates.io token, so it does not follow the moving v1 branch.
+      # Pinned to v1.0.6. This job mints the crates.io token, so it does not follow the moving v1 branch.
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9
         id: auth
 
