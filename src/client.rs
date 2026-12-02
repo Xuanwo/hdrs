@@ -60,6 +60,10 @@ impl FileSystem {
 
 impl Drop for FileSystem {
     fn drop(&mut self) {
+        // Tests build placeholder handles that never connected and own no JNI reference.
+        if self.0.is_null() {
+            return;
+        }
         // libhdfs releases the JNI reference even if Java FileSystem.close fails.
         if unsafe { hdfsDisconnect(self.0) } != 0 {
             warn!(
@@ -67,6 +71,14 @@ impl Drop for FileSystem {
                 io::Error::last_os_error()
             );
         }
+    }
+}
+
+#[cfg(test)]
+impl FileSystem {
+    /// Returns a placeholder handle for option tests that must not reach libhdfs.
+    pub(crate) fn placeholder() -> Arc<Self> {
+        Arc::new(FileSystem(std::ptr::null_mut()))
     }
 }
 
