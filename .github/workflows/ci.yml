@@ -134,7 +134,7 @@ jobs:
         shell: bash
         run: |
           export CLASSPATH=$(${HADOOP_HOME}/bin/hadoop classpath --glob)
-          cargo test --features async_file -- --nocapture
+          cargo test --features async_file,hdfs_2_7 -- --nocapture
         env:
           LD_LIBRARY_PATH: ${{ env.JAVA_HOME }}/lib/server:${{ env.HADOOP_HOME }}/lib/native
           HDRS_TEST: on

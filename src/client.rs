@@ -371,6 +371,61 @@ impl Client {
         Ok(())
     }
 
+    /// Truncate a file to the given length.
+    ///
+    /// Returns `true` if the file has been truncated to `length` and is
+    /// immediately available for further writes, or `false` if HDFS has
+    /// started a background recovery of the last block. In the latter case,
+    /// the caller must wait for recovery to finish before writing to the file
+    /// again.
+    ///
+    /// Truncating to a larger length is an error.
+    ///
+    /// # Notes
+    ///
+    /// This API requires Hadoop 2.7 or later and is only available with the
+    /// `hdfs_2_7` feature enabled.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use hdrs::{Client, ClientBuilder};
+    ///
+    /// let fs = ClientBuilder::new("default")
+    ///     .with_user("default")
+    ///     .connect()
+    ///     .expect("client connect succeed");
+    /// let _ = fs.truncate_file("/tmp/hello.txt", 5);
+    /// ```
+    #[cfg(feature = "hdfs_2_7")]
+    pub fn truncate_file(&self, path: &str, length: u64) -> io::Result<bool> {
+        debug!("truncate file {} to {}", path, length);
+
+        let length = i64::try_from(length).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "file length exceeds the i64 range supported by HDFS",
+            )
+        })?;
+        let path = CString::new(path)?;
+
+        // hdfsTruncateFile returns 1 if the truncation completed, 0 if a
+        // background block recovery was started, and -1 on error.
+        let n = unsafe { hdfsTruncateFile(self.fs.as_raw(), path.as_ptr(), length) };
+
+        match n {
+            1 => {
+                debug!("truncate file finished");
+                Ok(true)
+            }
+            0 => {
+                debug!("truncate file started background block recovery");
+                Ok(false)
+            }
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+
     /// Delete a dir.
     ///
     /// # Examples
