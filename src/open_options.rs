@@ -1,9 +1,11 @@
 use std::ffi::{c_int, c_short, CString};
 use std::io::{Error, ErrorKind, Result};
+use std::sync::Arc;
 
 use hdfs_sys::*;
 use log::debug;
 
+use crate::client::FileSystem;
 use crate::File;
 
 /// Options and flags which can be used to configure how a file is opened.
@@ -46,7 +48,7 @@ use crate::File;
 /// ```
 #[derive(Debug, Clone)]
 pub struct OpenOptions {
-    fs: hdfsFS,
+    fs: Arc<FileSystem>,
 
     read: bool,
     write: bool,
@@ -59,12 +61,8 @@ pub struct OpenOptions {
     blocksize: usize,
 }
 
-/// HDFS's client handle is thread safe.
-unsafe impl Send for OpenOptions {}
-unsafe impl Sync for OpenOptions {}
-
 impl OpenOptions {
-    pub(crate) fn new(fs: hdfsFS) -> Self {
+    pub(crate) fn new(fs: Arc<FileSystem>) -> Self {
         OpenOptions {
             fs,
 
@@ -393,7 +391,7 @@ impl OpenOptions {
                 )
             })?;
             hdfsOpenFile(
-                self.fs,
+                self.fs.as_raw(),
                 p.as_ptr(),
                 flags,
                 buffer_size,
@@ -406,8 +404,9 @@ impl OpenOptions {
             return Err(Error::last_os_error());
         }
 
+        let file = File::new(Arc::clone(&self.fs), b, path);
         debug!("file {} with flags {} opened", path, flags);
-        Ok(File::new(self.fs, b, path))
+        Ok(file)
     }
 
     #[cfg(feature = "async_file")]
