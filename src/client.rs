@@ -375,9 +375,8 @@ impl Client {
     ///
     /// Returns `true` when the truncation has completed and the file is
     /// immediately available for further writes. Returns `false` while HDFS
-    /// still has to recover the last block. This includes a recovery that an
-    /// earlier call already started for the same target length, which keeps
-    /// returning `false` until recovery finishes.
+    /// still has to recover the last block, including a recovery that is
+    /// already in progress from an earlier call.
     ///
     /// `false` does not necessarily mean that the file still reports its old
     /// length: HDFS updates the visible length before the last block finishes
@@ -388,6 +387,10 @@ impl Client {
     /// The caller must wait for recovery to finish before updating the file
     /// again. Hadoop exposes the completion state through
     /// `DistributedFileSystem.isFileClosed`; hdrs does not wrap that API.
+    /// Retrying `truncate_file` with the same length is not a reliable wait:
+    /// on Hadoop 3.1.3 and 3.2.1, a retry during copy-on-truncate recovery can
+    /// fail with Hadoop's `AlreadyBeingCreatedException` instead of returning
+    /// `false`.
     ///
     /// Truncating to a larger length, or truncating a path that does not
     /// exist, is an error.

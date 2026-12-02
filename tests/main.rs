@@ -805,10 +805,14 @@ fn test_truncate_file() -> Result<()> {
     );
 
     // HDFS updates the visible length before recovery finishes (for example
-    // with copy-on-truncate), so only the native recovery state is used to
-    // wait here: truncating to the same target reports `false` while recovery
-    // is pending, including a recovery that has already been started, and
-    // `true` once it has completed.
+    // with copy-on-truncate), so the length is not used to wait here. This
+    // fixture has no snapshots and no rolling upgrade, so HDFS performs an
+    // ordinary in-place truncate: on that path a repeated truncate to the
+    // same target reports `false` while recovery is pending and `true` once
+    // it has completed. This is specific to the tested fixture, not a general
+    // API guarantee: copy-on-truncate recovery can instead make the retry
+    // fail. The documented completion check is
+    // DistributedFileSystem.isFileClosed, which hdrs does not wrap.
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if fs.truncate_file(&path, 5)? {
