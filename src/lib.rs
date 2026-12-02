@@ -69,7 +69,7 @@ mod client;
 pub use client::{Client, ClientBuilder};
 
 mod file;
-pub use file::File;
+pub use file::{File, ZeroCopyBuffer};
 
 #[cfg(feature = "async_file")]
 mod async_file;
