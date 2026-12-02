@@ -70,6 +70,8 @@ export LD_LIBRARY_PATH=${JAVA_HOME}/lib/server:${HADOOP_HOME}/lib/native:${LD_LI
 
 `hdrs` requires at least hadoop 2.6 to work: Older version of hadoop doesn't handle errno correctly. In older versions, hadoop will set errno to `3` if input path is an empty dir.
 
+With the `hdfs_2_9` feature, block sizes above `i32::MAX` are available through the Hadoop stream builder, and the runtime requirement becomes hadoop 2.9 or later.
+
 ## Contributing
 
 Check out the [CONTRIBUTING.md](./CONTRIBUTING.md) guide for more details on getting started with contributing to this project.

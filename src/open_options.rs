@@ -1,4 +1,4 @@
-use std::ffi::{c_int, c_short, CString};
+use std::ffi::{c_char, c_int, c_short, CString};
 use std::io::{Error, ErrorKind, Result};
 use std::sync::Arc;
 
@@ -101,6 +101,12 @@ impl OpenOptions {
     /// Sets size of block.
     ///
     /// Pass `0` if you want to use the default configured values.
+    ///
+    /// Block sizes above [`i32::MAX`] require the `hdfs_2_9` feature and a
+    /// write-only open. They use libhdfs's stream builder, so the resulting
+    /// binary needs Hadoop 2.9 or later at runtime. Without that feature, or
+    /// for any other access mode, such a size returns
+    /// [`ErrorKind::InvalidInput`].
     ///
     /// `0` by default.
     pub fn with_blocksize(&mut self, blocksize: usize) -> &mut Self {
@@ -419,20 +425,14 @@ impl OpenOptions {
                     format!("`replication` {} exceeds valid `c_short`", self.replication),
                 )
             })?;
-            let blocksize: i32 = self.blocksize.try_into().map_err(|_| {
-                Error::new(
-                    ErrorKind::InvalidInput,
-                    format!("`blocksize` {} exceeds valid `i32`", self.blocksize),
-                )
-            })?;
-            hdfsOpenFile(
+            open_native_file(
                 self.fs.as_raw(),
                 p.as_ptr(),
                 flags,
                 buffer_size,
                 replication,
-                blocksize,
-            )
+                self.blocksize,
+            )?
         };
 
         if b.is_null() {
@@ -452,4 +452,117 @@ impl OpenOptions {
         let file = blocking::unblock(move || opt.open(&path)).await?;
         Ok(super::AsyncFile::new(file, false))
     }
+}
+
+/// Opens a file through libhdfs with the configured stream settings.
+///
+/// Sizes that fit the legacy `hdfsOpenFile` parameter keep using that entry
+/// point. The Hadoop 2.9 stream builder is only used for the opt-in large
+/// block path, so the default build keeps its 2.6 ABI requirement.
+///
+/// # Safety
+///
+/// `fs` must be a valid libhdfs filesystem and `path` a valid C string.
+unsafe fn open_native_file(
+    fs: hdfsFS,
+    path: *const c_char,
+    flags: c_int,
+    buffer_size: c_int,
+    replication: c_short,
+    blocksize: usize,
+) -> Result<hdfsFile> {
+    #[cfg(feature = "hdfs_2_9")]
+    {
+        if blocksize > i32::MAX as usize {
+            return unsafe {
+                open_native_file_with_stream_builder(
+                    fs,
+                    path,
+                    flags,
+                    buffer_size,
+                    replication,
+                    blocksize,
+                )
+            };
+        }
+    }
+
+    let blocksize: i32 = blocksize.try_into().map_err(|_| {
+        Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "`blocksize` {blocksize} exceeds valid `i32`; enable the `hdfs_2_9` feature to use larger block sizes"
+            ),
+        )
+    })?;
+
+    Ok(unsafe { hdfsOpenFile(fs, path, flags, buffer_size, replication, blocksize) })
+}
+
+/// Opens a file through the Hadoop 2.9 stream builder.
+///
+/// The builder must be built or freed on every path. `hdfsStreamBuilderBuild`
+/// consumes it on both success and failure.
+///
+/// # Safety
+///
+/// `fs` must be a valid libhdfs filesystem and `path` a valid C string.
+#[cfg(feature = "hdfs_2_9")]
+unsafe fn open_native_file_with_stream_builder(
+    fs: hdfsFS,
+    path: *const c_char,
+    flags: c_int,
+    buffer_size: c_int,
+    replication: c_short,
+    blocksize: usize,
+) -> Result<hdfsFile> {
+    // libhdfs rejects the block size and replication setters unless the stream
+    // is write-only. Reject early so the file is not opened without the
+    // requested block size.
+    if flags & libc::O_ACCMODE != libc::O_WRONLY {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "block sizes above `i32::MAX` require a write-only open",
+        ));
+    }
+
+    let blocksize: i64 = blocksize.try_into().map_err(|_| {
+        Error::new(
+            ErrorKind::InvalidInput,
+            format!("`blocksize` {blocksize} exceeds valid `i64`"),
+        )
+    })?;
+
+    let builder = unsafe { hdfsStreamBuilderAlloc(fs, path, flags) };
+    if builder.is_null() {
+        return Err(Error::last_os_error());
+    }
+
+    if buffer_size != 0 && unsafe { hdfsStreamBuilderSetBufferSize(builder, buffer_size) } != 0 {
+        return Err(unsafe { free_stream_builder_with_error(builder) });
+    }
+    if replication != 0 && unsafe { hdfsStreamBuilderSetReplication(builder, replication) } != 0 {
+        return Err(unsafe { free_stream_builder_with_error(builder) });
+    }
+    if unsafe { hdfsStreamBuilderSetDefaultBlockSize(builder, blocksize) } != 0 {
+        return Err(unsafe { free_stream_builder_with_error(builder) });
+    }
+
+    // Build frees the builder whether the open succeeds or fails. Its error is
+    // reported through the returned null handle and errno, like hdfsOpenFile.
+    Ok(unsafe { hdfsStreamBuilderBuild(builder) })
+}
+
+/// Captures the pending native error before freeing a builder that was not
+/// built.
+///
+/// # Safety
+///
+/// `builder` must come from `hdfsStreamBuilderAlloc` and must not have been
+/// passed to `hdfsStreamBuilderBuild`.
+#[cfg(feature = "hdfs_2_9")]
+unsafe fn free_stream_builder_with_error(builder: *mut hdfsStreamBuilder) -> Error {
+    let error = Error::last_os_error();
+    unsafe { hdfsStreamBuilderFree(builder) };
+    error
 }
