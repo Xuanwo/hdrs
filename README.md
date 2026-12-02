@@ -41,6 +41,7 @@ export JAVA_HOME=/path/to/java
 export LD_LIBRARY_PATH=${JAVA_HOME}/lib/server:${LD_LIBRARY_PATH}
 ```
 
+- Enable `hdfs_2_7` feature to use APIs that require Hadoop 2.7 or later, such as `truncate_file`.
 - Enable `vendored` feature to compile `libhdfs` and link in static.
 - Specify `HDFS_LIB_DIR` or `HADOOP_HOME` to load from specified path instead of compile.
 - Specify `HDFS_STATIC=1` to link `libhdfs` in static.
