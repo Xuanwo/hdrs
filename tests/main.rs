@@ -3,7 +3,6 @@ use std::{env, io};
 use anyhow::Result;
 use hdrs::ClientBuilder;
 use log::debug;
-use rand::{Rng, RngCore};
 
 #[test]
 fn test_connect() -> Result<()> {
@@ -171,9 +170,8 @@ fn test_file() -> Result<()> {
 
     let path = format!("{work_dir}{}", uuid::Uuid::new_v4());
 
-    let mut rng = rand::thread_rng();
-    let mut content = vec![0; rng.gen_range(1024..4 * 1024 * 1024)];
-    rng.fill_bytes(&mut content);
+    let mut content = vec![0_u8; rand::random_range(1024..4 * 1024 * 1024)];
+    rand::fill(&mut content);
 
     {
         // Write file
@@ -266,9 +264,8 @@ async fn test_tokio_file() -> Result<()> {
 
     let path = format!("{work_dir}{}", uuid::Uuid::new_v4());
 
-    let mut rng = rand::thread_rng();
-    let mut content = vec![0; rng.gen_range(1024..4 * 1024 * 1024)];
-    rng.fill_bytes(&mut content);
+    let mut content = vec![0_u8; rand::random_range(1024..4 * 1024 * 1024)];
+    rand::fill(&mut content);
 
     {
         // Write file
@@ -355,9 +352,8 @@ async fn test_futures_file() -> Result<()> {
 
     let path = format!("{work_dir}{}", uuid::Uuid::new_v4());
 
-    let mut rng = rand::thread_rng();
-    let mut content = vec![0; rng.gen_range(1024..4 * 1024 * 1024)];
-    rng.fill_bytes(&mut content);
+    let mut content = vec![0_u8; rand::random_range(1024..4 * 1024 * 1024)];
+    rand::fill(&mut content);
 
     {
         // Write file
