@@ -164,12 +164,17 @@ impl File {
         }
 
         let raw = unsafe { hadoopReadZero(self.f, options, max_len) };
+
+        // Capture errno before freeing the options. hadoopRzOptionsFree enters
+        // the JVM and can overwrite it, which would hide the native read error.
+        let error = raw.is_null().then(Error::last_os_error);
+
         // The options only describe this read. The returned buffer owns its
         // native byte buffer independently.
         unsafe { hadoopRzOptionsFree(options) };
 
-        if raw.is_null() {
-            return Err(map_zero_copy_error(Error::last_os_error()));
+        if let Some(error) = error {
+            return Err(map_zero_copy_error(error));
         }
 
         let len = unsafe { hadoopRzBufferLength(raw) };
