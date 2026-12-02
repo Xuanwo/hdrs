@@ -582,9 +582,18 @@ fn test_large_blocksize_append_is_rejected() -> Result<()> {
     let fs = ClientBuilder::new(&name_node).connect()?;
 
     let path = format!("{work_dir}{}", uuid::Uuid::new_v4());
-    let mut fixture = fs.open_file().create(true).write(true).open(&path)?;
+    // Single-node fixtures often keep the default replication of 3. Set the
+    // fixture file's replication explicitly so appending does not require
+    // replacing unavailable datanodes.
+    let mut fixture = fs
+        .open_file()
+        .create(true)
+        .write(true)
+        .with_replication(1)
+        .open(&path)?;
     fixture.write_all(b"before")?;
     fixture.try_close()?;
+    assert_eq!(fs.metadata(&path)?.replication(), 1);
 
     let blocksize = i32::MAX as usize + 1;
 
