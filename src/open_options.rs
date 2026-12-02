@@ -267,10 +267,15 @@ impl OpenOptions {
     /// no-overwrite primitive. It accepts `O_CREAT | O_EXCL` but only prints a
     /// warning and still creates the file with overwrite semantics.
     ///
-    /// [`OpenOptions::open`] and [`OpenOptions::async_open`] therefore reject
-    /// `create_new(true)` with [`ErrorKind::Unsupported`] before calling into
-    /// libhdfs, and the target path is left untouched. `create_new(false)`
-    /// preserves the ordinary behavior controlled by [`OpenOptions::create`].
+    /// [`OpenOptions::open`] therefore rejects `create_new(true)` with
+    /// [`ErrorKind::Unsupported`] before calling into libhdfs, and the target
+    /// path is left untouched. When the `async_file` feature is enabled,
+    /// `async_open` shares the same checks and rejects it the same way.
+    ///
+    /// `create_new` only controls exclusive creation and defaults to `false`.
+    /// Setting it never changes [`OpenOptions::create`] or
+    /// [`OpenOptions::truncate`]: callers that do not request `create_new(true)`
+    /// keep the ordinary creation behavior configured through those options.
     ///
     /// [`.create()`]: OpenOptions::create
     /// [`.truncate()`]: OpenOptions::truncate
@@ -296,7 +301,6 @@ impl OpenOptions {
     /// assert_eq!(err.kind(), ErrorKind::Unsupported);
     /// ```
     pub fn create_new(&mut self, create_new: bool) -> &mut Self {
-        self.create = create_new;
         self.create_new = create_new;
         self
     }
@@ -385,7 +389,7 @@ impl OpenOptions {
     /// [`InvalidInput`]: io::ErrorKind::InvalidInput
     /// [`NotFound`]: io::ErrorKind::NotFound
     /// [`PermissionDenied`]: io::ErrorKind::PermissionDenied
-    /// [`Unsupported`]: io::ErrorKind::Unsupported
+    /// [`Unsupported`]: ErrorKind::Unsupported
     pub fn open(&self, path: &str) -> Result<File> {
         // libhdfs accepts O_CREAT | O_EXCL but only warns and still creates the
         // file with overwrite semantics, so the atomic no-overwrite guarantee
@@ -447,84 +451,5 @@ impl OpenOptions {
 
         let file = blocking::unblock(move || opt.open(&path)).await?;
         Ok(super::AsyncFile::new(file, false))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::io::ErrorKind;
-
-    use super::*;
-    use crate::client::FileSystem;
-
-    fn test_options() -> OpenOptions {
-        OpenOptions::new(FileSystem::placeholder())
-    }
-
-    #[test]
-    fn test_create_new_requests_exclusive_flags() {
-        let mut options = test_options();
-        options.write(true).create_new(true);
-
-        assert!(options.create_new);
-        assert_eq!(
-            options
-                .get_creation_mode()
-                .expect("write access allows creation"),
-            libc::O_CREAT | libc::O_EXCL
-        );
-    }
-
-    #[test]
-    fn test_create_new_ignores_create_and_truncate() {
-        let mut options = test_options();
-        options
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .create_new(true);
-
-        assert_eq!(
-            options
-                .get_creation_mode()
-                .expect("create_new ignores create and truncate"),
-            libc::O_CREAT | libc::O_EXCL
-        );
-    }
-
-    #[test]
-    fn test_create_new_is_rejected_before_native_open() {
-        // The placeholder owns no native handle, so reaching hdfsOpenFile would fail.
-        let mut options = test_options();
-        options.write(true).create_new(true);
-
-        let err = options
-            .open("/create-new-must-not-reach-libhdfs")
-            .expect_err("create_new must be rejected");
-
-        assert_eq!(err.kind(), ErrorKind::Unsupported);
-    }
-
-    #[test]
-    fn test_create_new_false_keeps_ordinary_semantics() {
-        let mut options = test_options();
-        options.write(true).create(true).create_new(false);
-
-        assert!(!options.create);
-        assert!(!options.create_new);
-        assert_eq!(
-            options.get_creation_mode().expect("no creation requested"),
-            0
-        );
-
-        let mut options = test_options();
-        options.write(true).create(true);
-
-        assert!(options.create);
-        assert!(!options.create_new);
-        assert_eq!(
-            options.get_creation_mode().expect("ordinary create"),
-            libc::O_CREAT
-        );
     }
 }

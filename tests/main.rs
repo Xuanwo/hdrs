@@ -273,7 +273,7 @@ fn test_create_new_is_unsupported() -> Result<()> {
         .read_to_string(&mut contents)?;
     assert_eq!(contents, "ordinary");
 
-    // create_new(false) keeps ordinary create semantics.
+    // create_new(false) leaves an explicit create intact, so ordinary creation works.
     let mut file = fs
         .open_file()
         .write(true)
@@ -293,9 +293,89 @@ fn test_create_new_is_unsupported() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn test_create_new_option_independence() -> Result<()> {
+    use std::io::{Read, Write};
+
+    let _ = env_logger::try_init();
+    dotenv::from_filename(".env").ok();
+    if env::var("HDRS_TEST").unwrap_or_default() != "on" {
+        return Ok(());
+    }
+
+    let name_node = env::var("HDRS_NAMENODE")?;
+    let work_dir = env::var("HDRS_WORKDIR").unwrap_or_default();
+    let fs = ClientBuilder::new(&name_node).connect()?;
+
+    let path = format!("{work_dir}{}", uuid::Uuid::new_v4());
+    let mut fixture = fs.open_file().create(true).write(true).open(&path)?;
+    fixture.write_all(b"fixture")?;
+    fixture.try_close()?;
+
+    // create_new(false) must not clear an explicit create, so read + create
+    // still fails validation instead of opening the file.
+    assert_eq!(
+        fs.open_file()
+            .read(true)
+            .create(true)
+            .create_new(false)
+            .open(&path)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+
+    // Repeated create_new toggles keep the explicit create as well.
+    assert_eq!(
+        fs.open_file()
+            .read(true)
+            .create(true)
+            .create_new(true)
+            .create_new(false)
+            .open(&path)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+
+    // create(false) must not clear create_new, so the guarded rejection still runs.
+    assert_eq!(
+        fs.open_file()
+            .write(true)
+            .create_new(true)
+            .create(false)
+            .open(&path)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Unsupported
+    );
+
+    // Disabling create_new without an explicit create keeps a read-only open valid.
+    let mut contents = String::new();
+    fs.open_file()
+        .read(true)
+        .create_new(true)
+        .create_new(false)
+        .open(&path)?
+        .read_to_string(&mut contents)?;
+    assert_eq!(contents, "fixture");
+
+    // Defaults: no access mode is invalid, and read alone opens the fixture.
+    assert_eq!(
+        fs.open_file().open(&path).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert!(fs.open_file().read(true).open(&path).is_ok());
+
+    fs.remove_file(&path)?;
+    Ok(())
+}
+
 #[cfg(feature = "async_file")]
 #[tokio::test]
 async fn test_async_create_new_is_unsupported() -> Result<()> {
+    use futures::AsyncWriteExt;
+
     let _ = env_logger::try_init();
     dotenv::from_filename(".env").ok();
     if env::var("HDRS_TEST").unwrap_or_default() != "on" {
@@ -322,6 +402,36 @@ async fn test_async_create_new_is_unsupported() -> Result<()> {
         io::ErrorKind::NotFound
     );
 
+    let mut file = fs
+        .open_file()
+        .create(true)
+        .write(true)
+        .async_open(&path)
+        .await?;
+    file.write_all(b"fixture").await?;
+    file.close().await?;
+
+    // The async path shares the options: create_new(false) keeps explicit create.
+    let err = fs
+        .open_file()
+        .read(true)
+        .create(true)
+        .create_new(false)
+        .async_open(&path)
+        .await
+        .err()
+        .expect("read + create must fail validation");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+    // Disabling create_new without an explicit create keeps a read-only open valid.
+    fs.open_file()
+        .read(true)
+        .create_new(true)
+        .create_new(false)
+        .async_open(&path)
+        .await?;
+
+    fs.remove_file(&path)?;
     Ok(())
 }
 
