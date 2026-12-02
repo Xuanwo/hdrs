@@ -1,11 +1,12 @@
 use std::io::{Error, ErrorKind, Read, Result, Seek, SeekFrom, Write};
 use std::ptr;
+use std::sync::Arc;
 
 use hdfs_sys::*;
 use libc::c_void;
 use log::{debug, warn};
 
-use crate::Client;
+use crate::client::FileSystem;
 
 // at most 2^30 bytes, ~1GB
 const FILE_LIMIT: usize = 1073741824;
@@ -34,7 +35,7 @@ const FILE_LIMIT: usize = 1073741824;
 /// ```
 #[derive(Debug)]
 pub struct File {
-    fs: hdfsFS,
+    fs: Arc<FileSystem>,
     f: hdfsFile,
     path: String,
 }
@@ -49,7 +50,7 @@ impl Drop for File {
             return;
         }
         unsafe {
-            let error_code = hdfsCloseFile(self.fs, self.f);
+            let error_code = hdfsCloseFile(self.fs.as_raw(), self.f);
             // hdfsCloseFile will free self.f no matter success or failed.
             self.f = ptr::null_mut();
             match error_code {
@@ -65,7 +66,7 @@ impl Drop for File {
 }
 
 impl File {
-    pub(crate) fn new(fs: hdfsFS, f: hdfsFile, path: &str) -> Self {
+    pub(crate) fn new(fs: Arc<FileSystem>, f: hdfsFile, path: &str) -> Self {
         File {
             fs,
             f,
@@ -75,7 +76,7 @@ impl File {
 
     /// Works only for files opened in read-only mode.
     fn inner_seek(&self, offset: i64) -> Result<()> {
-        let n = unsafe { hdfsSeek(self.fs, self.f, offset) };
+        let n = unsafe { hdfsSeek(self.fs.as_raw(), self.f, offset) };
 
         if n == -1 {
             return Err(Error::last_os_error());
@@ -85,7 +86,7 @@ impl File {
     }
 
     fn tell(&self) -> Result<i64> {
-        let n = unsafe { hdfsTell(self.fs, self.f) };
+        let n = unsafe { hdfsTell(self.fs.as_raw(), self.f) };
 
         if n == -1 {
             return Err(Error::last_os_error());
@@ -97,7 +98,7 @@ impl File {
     pub fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize> {
         let n = unsafe {
             hdfsPread(
-                self.fs,
+                self.fs.as_raw(),
                 self.f,
                 offset as i64,
                 buf.as_ptr() as *mut c_void,
@@ -117,7 +118,7 @@ impl File {
     /// Call this to observe close errors. On failure the native handle is
     /// already released, so `Drop` will not retry.
     pub fn try_close(mut self) -> Result<()> {
-        let error_code = unsafe { hdfsCloseFile(self.fs, self.f) };
+        let error_code = unsafe { hdfsCloseFile(self.fs.as_raw(), self.f) };
         // hdfsCloseFile will free self.f no matter success or failed.
         self.f = ptr::null_mut();
 
@@ -133,7 +134,7 @@ impl Read for File {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
         let n = unsafe {
             hdfsRead(
-                self.fs,
+                self.fs.as_raw(),
                 self.f,
                 buf.as_ptr() as *mut c_void,
                 buf.len().min(FILE_LIMIT) as i32,
@@ -162,7 +163,7 @@ impl Seek for File {
                 Ok(offset)
             }
             SeekFrom::End(n) => {
-                let meta = Client::new(self.fs).metadata(&self.path)?;
+                let meta = self.fs.metadata(&self.path)?;
                 let offset = meta.len() as i64 + n;
                 self.inner_seek(offset)?;
                 Ok(offset as u64)
@@ -175,7 +176,7 @@ impl Write for File {
     fn write(&mut self, buf: &[u8]) -> Result<usize> {
         let n = unsafe {
             hdfsWrite(
-                self.fs,
+                self.fs.as_raw(),
                 self.f,
                 buf.as_ptr() as *const c_void,
                 buf.len().min(FILE_LIMIT) as i32,
@@ -190,7 +191,7 @@ impl Write for File {
     }
 
     fn flush(&mut self) -> Result<()> {
-        let n = unsafe { hdfsFlush(self.fs, self.f) };
+        let n = unsafe { hdfsFlush(self.fs.as_raw(), self.f) };
 
         if n == -1 {
             return Err(Error::last_os_error());
@@ -204,7 +205,7 @@ impl Read for &File {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
         let n = unsafe {
             hdfsRead(
-                self.fs,
+                self.fs.as_raw(),
                 self.f,
                 buf.as_ptr() as *mut c_void,
                 buf.len().min(FILE_LIMIT) as i32,
@@ -244,7 +245,7 @@ impl Write for &File {
     fn write(&mut self, buf: &[u8]) -> Result<usize> {
         let n = unsafe {
             hdfsWrite(
-                self.fs,
+                self.fs.as_raw(),
                 self.f,
                 buf.as_ptr() as *const c_void,
                 buf.len().min(FILE_LIMIT) as i32,
@@ -259,7 +260,7 @@ impl Write for &File {
     }
 
     fn flush(&mut self) -> Result<()> {
-        let n = unsafe { hdfsFlush(self.fs, self.f) };
+        let n = unsafe { hdfsFlush(self.fs.as_raw(), self.f) };
 
         if n == -1 {
             return Err(Error::last_os_error());
@@ -292,7 +293,7 @@ mod tests {
             .expect("open file success");
 
         assert!(!f.f.is_null());
-        assert!(!f.fs.is_null());
+        assert!(!f.fs.as_raw().is_null());
     }
 
     #[test]

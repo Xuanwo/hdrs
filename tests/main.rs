@@ -3,7 +3,6 @@ use std::{env, io};
 use anyhow::Result;
 use hdrs::ClientBuilder;
 use log::debug;
-use rand::{Rng, RngCore};
 
 #[test]
 fn test_connect() -> Result<()> {
@@ -14,6 +13,77 @@ fn test_connect() -> Result<()> {
     let fs = ClientBuilder::new(&name_node).connect();
     assert!(fs.is_ok());
 
+    Ok(())
+}
+
+#[test]
+fn test_files_outlive_client() -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    dotenv::from_filename(".env").ok();
+    if env::var("HDRS_TEST").unwrap_or_default() != "on" {
+        return Ok(());
+    }
+
+    let name_node = env::var("HDRS_NAMENODE")?;
+    let work_dir = env::var("HDRS_WORKDIR").unwrap_or_default();
+    let path = format!("{work_dir}{}", uuid::Uuid::new_v4());
+
+    let client = ClientBuilder::new(&name_node).connect()?;
+    let peer = ClientBuilder::new(&name_node).connect()?;
+    let mut options = client.open_file();
+    drop(client);
+
+    let mut writer = options.clone().create(true).write(true).open(&path)?;
+    writer.write_all(b"hello world")?;
+    writer.try_close()?;
+
+    let mut reader = options.read(true).open(&path)?;
+    drop(options);
+    assert_eq!(reader.seek(SeekFrom::End(-5))?, 6);
+    let mut tail = Vec::new();
+    reader.read_to_end(&mut tail)?;
+    assert_eq!(tail, b"world");
+    drop(reader);
+
+    assert_eq!(peer.metadata(&path)?.len(), 11);
+    peer.remove_file(&path)?;
+    Ok(())
+}
+
+#[cfg(feature = "async_file")]
+#[tokio::test]
+async fn test_async_file_outlives_client() -> Result<()> {
+    use futures::AsyncWriteExt;
+    use std::io::Read;
+
+    dotenv::from_filename(".env").ok();
+    if env::var("HDRS_TEST").unwrap_or_default() != "on" {
+        return Ok(());
+    }
+
+    let name_node = env::var("HDRS_NAMENODE")?;
+    let work_dir = env::var("HDRS_WORKDIR").unwrap_or_default();
+    let path = format!("{work_dir}{}", uuid::Uuid::new_v4());
+
+    let client = ClientBuilder::new(&name_node).connect()?;
+    let peer = ClientBuilder::new(&name_node).connect()?;
+    let mut options = client.open_file();
+    drop(client);
+
+    let mut writer = options.create(true).write(true).async_open(&path).await?;
+    drop(options);
+    writer.write_all(b"hello world").await?;
+    writer.close().await?;
+    drop(writer);
+
+    let mut contents = Vec::new();
+    peer.open_file()
+        .read(true)
+        .open(&path)?
+        .read_to_end(&mut contents)?;
+    assert_eq!(contents, b"hello world");
+    peer.remove_file(&path)?;
     Ok(())
 }
 
@@ -171,9 +241,8 @@ fn test_file() -> Result<()> {
 
     let path = format!("{work_dir}{}", uuid::Uuid::new_v4());
 
-    let mut rng = rand::thread_rng();
-    let mut content = vec![0; rng.gen_range(1024..4 * 1024 * 1024)];
-    rng.fill_bytes(&mut content);
+    let mut content = vec![0_u8; rand::random_range(1024..4 * 1024 * 1024)];
+    rand::fill(&mut content);
 
     {
         // Write file
@@ -249,6 +318,54 @@ fn test_file() -> Result<()> {
 
 #[cfg(feature = "async_file")]
 #[tokio::test]
+async fn test_async_close_releases_file() -> Result<()> {
+    use futures::AsyncWriteExt;
+    use std::io::Read;
+
+    dotenv::from_filename(".env").ok();
+    if env::var("HDRS_TEST").unwrap_or_default() != "on" {
+        return Ok(());
+    }
+
+    let name_node = env::var("HDRS_NAMENODE")?;
+    let work_dir = env::var("HDRS_WORKDIR").unwrap_or_default();
+    let fs = ClientBuilder::new(&name_node).connect()?;
+
+    let path = format!("{work_dir}{}", uuid::Uuid::new_v4());
+    let mut file = fs
+        .open_file()
+        .create(true)
+        .write(true)
+        .async_open(&path)
+        .await?;
+    file.write_all(b"payload").await?;
+    file.close().await?;
+    file.close().await?;
+
+    // A completed close must release the write lease while AsyncFile is still alive.
+    // Use create/overwrite instead of append: local ChecksumFileSystem rejects append.
+    let mut again = fs
+        .open_file()
+        .create(true)
+        .write(true)
+        .async_open(&path)
+        .await?;
+    again.write_all(b"replaced").await?;
+    again.close().await?;
+
+    let mut contents = Vec::new();
+    fs.open_file()
+        .read(true)
+        .open(&path)?
+        .read_to_end(&mut contents)?;
+    assert_eq!(contents, b"replaced");
+    drop(file);
+    fs.remove_file(&path)?;
+    Ok(())
+}
+
+#[cfg(feature = "async_file")]
+#[tokio::test]
 async fn test_tokio_file() -> Result<()> {
     use futures::io::*;
 
@@ -266,9 +383,8 @@ async fn test_tokio_file() -> Result<()> {
 
     let path = format!("{work_dir}{}", uuid::Uuid::new_v4());
 
-    let mut rng = rand::thread_rng();
-    let mut content = vec![0; rng.gen_range(1024..4 * 1024 * 1024)];
-    rng.fill_bytes(&mut content);
+    let mut content = vec![0_u8; rand::random_range(1024..4 * 1024 * 1024)];
+    rand::fill(&mut content);
 
     {
         // Write file
@@ -355,9 +471,8 @@ async fn test_futures_file() -> Result<()> {
 
     let path = format!("{work_dir}{}", uuid::Uuid::new_v4());
 
-    let mut rng = rand::thread_rng();
-    let mut content = vec![0; rng.gen_range(1024..4 * 1024 * 1024)];
-    rng.fill_bytes(&mut content);
+    let mut content = vec![0_u8; rand::random_range(1024..4 * 1024 * 1024)];
+    rand::fill(&mut content);
 
     {
         // Write file
