@@ -30,6 +30,10 @@
 //!
 //! - `async_file`: Enable async operation support
 //! - `hdfs_2_7`: Enable APIs that require HDFS 2.7 or later, such as `Client::truncate_file`
+//! - `hdfs_2_9`: Enable block sizes above `i32::MAX` through the Hadoop 2.9
+//!   stream builder. This raises the runtime requirement to Hadoop 2.9 or later.
+//!   On that native implementation, nonzero read buffer sizes use the
+//!   configured default; see [`OpenOptions::with_buffer_size`].
 //! - `vendored`: Ignore lib loading logic, enforce to complie and staticly link libhdfs
 //!
 //! # Compiletime
