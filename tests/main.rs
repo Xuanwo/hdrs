@@ -434,6 +434,236 @@ async fn test_async_create_new_is_unsupported() -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(feature = "hdfs_2_9"))]
+#[test]
+fn test_large_blocksize_requires_hdfs_2_9() -> Result<()> {
+    let _ = env_logger::try_init();
+    dotenv::from_filename(".env").ok();
+    if env::var("HDRS_TEST").unwrap_or_default() != "on" {
+        return Ok(());
+    }
+
+    let name_node = env::var("HDRS_NAMENODE")?;
+    let work_dir = env::var("HDRS_WORKDIR").unwrap_or_default();
+    let fs = ClientBuilder::new(&name_node).connect()?;
+
+    let path = format!("{work_dir}{}", uuid::Uuid::new_v4());
+    let err = fs
+        .open_file()
+        .create(true)
+        .write(true)
+        .with_blocksize(i32::MAX as usize + 1)
+        .open(&path)
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(
+        fs.metadata(&path).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+
+    Ok(())
+}
+
+#[cfg(feature = "hdfs_2_9")]
+#[test]
+fn test_large_blocksize() -> Result<()> {
+    use std::io::{Read, Write};
+
+    let _ = env_logger::try_init();
+    dotenv::from_filename(".env").ok();
+    if env::var("HDRS_TEST").unwrap_or_default() != "on" {
+        return Ok(());
+    }
+
+    let name_node = env::var("HDRS_NAMENODE")?;
+    let work_dir = env::var("HDRS_WORKDIR").unwrap_or_default();
+    let fs = ClientBuilder::new(&name_node).connect()?;
+
+    let path = format!("{work_dir}{}", uuid::Uuid::new_v4());
+    let blocksize = i32::MAX as usize + 1;
+
+    // create_new is still rejected before the native open.
+    let err = fs
+        .open_file()
+        .write(true)
+        .create_new(true)
+        .with_blocksize(blocksize)
+        .open(&path)
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    assert_eq!(
+        fs.metadata(&path).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+
+    // Creation records a block size that does not fit the legacy i32 parameter.
+    let mut writer = fs
+        .open_file()
+        .create(true)
+        .write(true)
+        .with_blocksize(blocksize)
+        .open(&path)?;
+    writer.write_all(b"large block size")?;
+    writer.try_close()?;
+    assert_eq!(fs.metadata(&path)?.block_size(), blocksize as i64);
+
+    // Overwrite goes through the same path and updates the block size.
+    // HDFS requires block sizes to be a multiple of the checksum size.
+    let new_blocksize = blocksize + 512;
+    let mut writer = fs
+        .open_file()
+        .create(true)
+        .write(true)
+        .with_blocksize(new_blocksize)
+        .open(&path)?;
+    writer.write_all(b"overwritten")?;
+    writer.try_close()?;
+    let metadata = fs.metadata(&path)?;
+    assert_eq!(metadata.block_size(), new_blocksize as i64);
+    assert_eq!(metadata.len(), 11);
+
+    let mut contents = Vec::new();
+    fs.open_file()
+        .read(true)
+        .open(&path)?
+        .read_to_end(&mut contents)?;
+    assert_eq!(contents, b"overwritten");
+
+    // Large block sizes are only meaningful for write-only streams.
+    assert_eq!(
+        fs.open_file()
+            .read(true)
+            .with_blocksize(blocksize)
+            .open(&path)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        fs.open_file()
+            .read(true)
+            .write(true)
+            .with_blocksize(blocksize)
+            .open(&path)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+
+    // Values that do not fit i64 fail before the native allocation.
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(
+        fs.open_file()
+            .create(true)
+            .write(true)
+            .with_blocksize(usize::MAX)
+            .open(&path)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+
+    fs.remove_file(&path)?;
+    Ok(())
+}
+
+#[test]
+fn test_large_blocksize_append_is_rejected() -> Result<()> {
+    use std::io::{Read, Write};
+
+    let _ = env_logger::try_init();
+    dotenv::from_filename(".env").ok();
+    if env::var("HDRS_TEST").unwrap_or_default() != "on" {
+        return Ok(());
+    }
+
+    let name_node = env::var("HDRS_NAMENODE")?;
+    let work_dir = env::var("HDRS_WORKDIR").unwrap_or_default();
+    let fs = ClientBuilder::new(&name_node).connect()?;
+
+    let path = format!("{work_dir}{}", uuid::Uuid::new_v4());
+    // Single-node fixtures often keep the default replication of 3. Set the
+    // fixture file's replication explicitly so appending does not require
+    // replacing unavailable datanodes.
+    let mut fixture = fs
+        .open_file()
+        .create(true)
+        .write(true)
+        .with_replication(1)
+        .open(&path)?;
+    fixture.write_all(b"before")?;
+    fixture.try_close()?;
+    assert_eq!(fs.metadata(&path)?.replication(), 1);
+
+    let blocksize = i32::MAX as usize + 1;
+
+    // create_new keeps its existing error precedence.
+    let err = fs
+        .open_file()
+        .append(true)
+        .create_new(true)
+        .with_blocksize(blocksize)
+        .open(&path)
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+
+    // libhdfs append has no block-size parameter, so a large request must fail
+    // before the native open and leave the existing contents untouched.
+    let err = fs
+        .open_file()
+        .append(true)
+        .with_blocksize(blocksize)
+        .open(&path)
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+    let mut contents = Vec::new();
+    fs.open_file()
+        .read(true)
+        .open(&path)?
+        .read_to_end(&mut contents)?;
+    assert_eq!(contents, b"before");
+
+    // Ordinary append still works on an integrated cluster. The local
+    // ChecksumFileSystem used by the default CI job rejects append.
+    if env::var("HDRS_INTEGRATED_TEST").unwrap_or_default() == "on" {
+        let mut appender = fs.open_file().append(true).open(&path)?;
+        appender.write_all(b"-after")?;
+        appender.try_close()?;
+
+        let mut contents = Vec::new();
+        fs.open_file()
+            .read(true)
+            .open(&path)?
+            .read_to_end(&mut contents)?;
+        assert_eq!(contents, b"before-after");
+    }
+
+    fs.remove_file(&path)?;
+    Ok(())
+}
+
+#[test]
+fn test_open_path_nul_is_rejected() -> Result<()> {
+    let _ = env_logger::try_init();
+    dotenv::from_filename(".env").ok();
+    if env::var("HDRS_TEST").unwrap_or_default() != "on" {
+        return Ok(());
+    }
+
+    let name_node = env::var("HDRS_NAMENODE")?;
+    let fs = ClientBuilder::new(&name_node).connect()?;
+
+    let err = fs
+        .open_file()
+        .read(true)
+        .open("/tmp/invalid\0path")
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+    Ok(())
+}
+
 #[test]
 fn test_file() -> Result<()> {
     use std::io::{Read, Seek, SeekFrom, Write};
