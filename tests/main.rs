@@ -772,3 +772,98 @@ fn test_client_with_user() -> Result<()> {
 
     Ok(())
 }
+
+#[cfg(feature = "hdfs_2_7")]
+#[test]
+fn test_truncate_file() -> Result<()> {
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
+
+    let _ = env_logger::try_init();
+    dotenv::from_filename(".env").ok();
+
+    if env::var("HDRS_INTEGRATED_TEST").unwrap_or_default() != "on" {
+        return Ok(());
+    }
+
+    let name_node = env::var("HDRS_NAMENODE")?;
+    let work_dir = env::var("HDRS_WORKDIR").unwrap_or_default();
+
+    let fs = ClientBuilder::new(&name_node).connect()?;
+    let path = format!("{work_dir}{}", uuid::Uuid::new_v4());
+
+    let mut f = fs.open_file().create(true).write(true).open(&path)?;
+    f.write_all(b"hello world")?;
+    f.try_close()?;
+    assert_eq!(fs.metadata(&path)?.len(), 11);
+
+    // 5 is inside the last block, so HDFS must start recovery before the file
+    // is ready for further writes.
+    assert!(
+        !fs.truncate_file(&path, 5)?,
+        "truncating inside the last block must require block recovery"
+    );
+
+    // HDFS updates the visible length before recovery finishes (for example
+    // with copy-on-truncate), so the length is not used to wait here. This
+    // fixture has no snapshots and no rolling upgrade, so HDFS performs an
+    // ordinary in-place truncate: on that path a repeated truncate to the
+    // same target reports `false` while recovery is pending and `true` once
+    // it has completed. This is specific to the tested fixture, not a general
+    // API guarantee: copy-on-truncate recovery can instead make the retry
+    // fail. The documented completion check is
+    // DistributedFileSystem.isFileClosed, which hdrs does not wrap.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if fs.truncate_file(&path, 5)? {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "truncate recovery did not finish within 30s"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // The truncated length and contents are visible once recovery completes.
+    assert_eq!(fs.metadata(&path)?.len(), 5);
+    {
+        let mut f = fs.open_file().read(true).open(&path)?;
+        let mut buf = String::new();
+        f.read_to_string(&mut buf)?;
+        assert_eq!(buf, "hello");
+    }
+
+    // Removing the remaining block does not need recovery.
+    assert!(fs.truncate_file(&path, 0)?);
+    assert_eq!(fs.metadata(&path)?.len(), 0);
+
+    // A reader reopened after truncating to zero sees EOF.
+    let mut f = fs.open_file().read(true).open(&path)?;
+    let mut buf = [0_u8; 1];
+    assert_eq!(f.read(&mut buf)?, 0);
+
+    // Truncating to a larger length must fail with the native errno and
+    // leave the file untouched.
+    let err = fs.truncate_file(&path, 1).unwrap_err();
+    debug!("truncate to a larger length failed with {err:?}");
+    assert!(err.raw_os_error().is_some(), "expected a native errno");
+    assert_eq!(fs.metadata(&path)?.len(), 0);
+
+    // A path with an interior NUL is rejected before reaching HDFS.
+    let err = fs.truncate_file("/tmp/invalid\0path", 0).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+    // Lengths above i64::MAX are rejected before reaching HDFS.
+    let err = fs.truncate_file(&path, u64::MAX).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+    // Truncating a nonexistent path must fail with the native errno.
+    let missing = format!("{work_dir}{}", uuid::Uuid::new_v4());
+    let err = fs.truncate_file(&missing, 0).unwrap_err();
+    debug!("truncate a missing path failed with {err:?}");
+    assert!(err.raw_os_error().is_some(), "expected a native errno");
+
+    fs.remove_file(&path)?;
+    Ok(())
+}

@@ -29,6 +29,7 @@
 //! # Features
 //!
 //! - `async_file`: Enable async operation support
+//! - `hdfs_2_7`: Enable APIs that require HDFS 2.7 or later, such as `Client::truncate_file`
 //! - `vendored`: Ignore lib loading logic, enforce to complie and staticly link libhdfs
 //!
 //! # Compiletime
