@@ -568,6 +568,94 @@ fn test_large_blocksize() -> Result<()> {
 }
 
 #[test]
+fn test_large_blocksize_append_is_rejected() -> Result<()> {
+    use std::io::{Read, Write};
+
+    let _ = env_logger::try_init();
+    dotenv::from_filename(".env").ok();
+    if env::var("HDRS_TEST").unwrap_or_default() != "on" {
+        return Ok(());
+    }
+
+    let name_node = env::var("HDRS_NAMENODE")?;
+    let work_dir = env::var("HDRS_WORKDIR").unwrap_or_default();
+    let fs = ClientBuilder::new(&name_node).connect()?;
+
+    let path = format!("{work_dir}{}", uuid::Uuid::new_v4());
+    let mut fixture = fs.open_file().create(true).write(true).open(&path)?;
+    fixture.write_all(b"before")?;
+    fixture.try_close()?;
+
+    let blocksize = i32::MAX as usize + 1;
+
+    // create_new keeps its existing error precedence.
+    let err = fs
+        .open_file()
+        .append(true)
+        .create_new(true)
+        .with_blocksize(blocksize)
+        .open(&path)
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+
+    // libhdfs append has no block-size parameter, so a large request must fail
+    // before the native open and leave the existing contents untouched.
+    let err = fs
+        .open_file()
+        .append(true)
+        .with_blocksize(blocksize)
+        .open(&path)
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+    let mut contents = Vec::new();
+    fs.open_file()
+        .read(true)
+        .open(&path)?
+        .read_to_end(&mut contents)?;
+    assert_eq!(contents, b"before");
+
+    // Ordinary append still works on an integrated cluster. The local
+    // ChecksumFileSystem used by the default CI job rejects append.
+    if env::var("HDRS_INTEGRATED_TEST").unwrap_or_default() == "on" {
+        let mut appender = fs.open_file().append(true).open(&path)?;
+        appender.write_all(b"-after")?;
+        appender.try_close()?;
+
+        let mut contents = Vec::new();
+        fs.open_file()
+            .read(true)
+            .open(&path)?
+            .read_to_end(&mut contents)?;
+        assert_eq!(contents, b"before-after");
+    }
+
+    fs.remove_file(&path)?;
+    Ok(())
+}
+
+#[test]
+fn test_open_path_nul_is_rejected() -> Result<()> {
+    let _ = env_logger::try_init();
+    dotenv::from_filename(".env").ok();
+    if env::var("HDRS_TEST").unwrap_or_default() != "on" {
+        return Ok(());
+    }
+
+    let name_node = env::var("HDRS_NAMENODE")?;
+    let fs = ClientBuilder::new(&name_node).connect()?;
+
+    let err = fs
+        .open_file()
+        .read(true)
+        .open("/tmp/invalid\0path")
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+    Ok(())
+}
+
+#[test]
 fn test_file() -> Result<()> {
     use std::io::{Read, Seek, SeekFrom, Write};
 

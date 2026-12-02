@@ -82,6 +82,13 @@ impl OpenOptions {
     ///
     /// Pass `0` if you want to use the default configured values.
     ///
+    /// # Hadoop 2.9 and later
+    ///
+    /// libhdfs routes `hdfsOpenFile` through its stream builder. The builder
+    /// rejects buffer-size changes on read streams and `hdfsOpenFile` ignores
+    /// that error, so nonzero read buffer sizes fall back to the configured
+    /// default. Write streams still honor the requested size.
+    ///
     /// `0` by default.
     pub fn with_buffer_size(&mut self, buffer_size: usize) -> &mut Self {
         self.buffer_size = buffer_size;
@@ -102,10 +109,11 @@ impl OpenOptions {
     ///
     /// Pass `0` if you want to use the default configured values.
     ///
-    /// Block sizes above [`i32::MAX`] require the `hdfs_2_9` feature and a
-    /// write-only open. They use libhdfs's stream builder, so the resulting
-    /// binary needs Hadoop 2.9 or later at runtime. Without that feature, or
-    /// for any other access mode, such a size returns
+    /// Block sizes above [`i32::MAX`] are supported for write-only creation
+    /// and overwrite when the `hdfs_2_9` feature is enabled. They use
+    /// libhdfs's stream builder, so the resulting binary needs Hadoop 2.9 or
+    /// later at runtime. Append opens cannot apply a block size, and without
+    /// the feature or for any other access mode, such a size returns
     /// [`ErrorKind::InvalidInput`].
     ///
     /// `0` by default.
@@ -369,7 +377,7 @@ impl OpenOptions {
     ///   create files atomically without overwriting.
     /// * [`InvalidInput`]: Invalid combinations of open options (truncate
     ///   without write access, no access mode set, incompatible integer values,
-    ///   etc.).
+    ///   a path too long for libhdfs, etc.).
     ///
     /// The following errors don't match any existing [`io::ErrorKind`] at the moment:
     /// * One of the directory components of the specified file path
@@ -410,6 +418,22 @@ impl OpenOptions {
 
         let flags = libc::O_CLOEXEC | self.get_access_mode()? | self.get_creation_mode()?;
 
+        // libhdfs's append path calls FileSystem.append(Path), which has no
+        // block-size parameter. Reject a large block size instead of silently
+        // appending with a different block size.
+        if self.append && self.blocksize > i32::MAX as usize {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "block sizes above `i32::MAX` are not supported for append",
+            ));
+        }
+
+        // Hadoop 2.9's stream builder stores strlen(path) in a C int and
+        // allocates sizeof(struct hdfsStreamBuilder) + strlen(path). The
+        // struct's trailing path[1] holds the NUL. Reject paths that do not
+        // fit before either native open path allocates.
+        validate_native_path(path)?;
+
         debug!("open file {} with flags {}", path, flags);
         let b = unsafe {
             let p = CString::new(path)?;
@@ -434,10 +458,6 @@ impl OpenOptions {
                 self.blocksize,
             )?
         };
-
-        if b.is_null() {
-            return Err(Error::last_os_error());
-        }
 
         let file = File::new(Arc::clone(&self.fs), b, path);
         debug!("file {} with flags {} opened", path, flags);
@@ -496,7 +516,11 @@ unsafe fn open_native_file(
         )
     })?;
 
-    Ok(unsafe { hdfsOpenFile(fs, path, flags, buffer_size, replication, blocksize) })
+    let file = unsafe { hdfsOpenFile(fs, path, flags, buffer_size, replication, blocksize) };
+    if file.is_null() {
+        return Err(Error::last_os_error());
+    }
+    Ok(file)
 }
 
 /// Opens a file through the Hadoop 2.9 stream builder.
@@ -550,7 +574,12 @@ unsafe fn open_native_file_with_stream_builder(
 
     // Build frees the builder whether the open succeeds or fails. Its error is
     // reported through the returned null handle and errno, like hdfsOpenFile.
-    Ok(unsafe { hdfsStreamBuilderBuild(builder) })
+    // Capture errno here, while the caller's CString is still alive.
+    let file = unsafe { hdfsStreamBuilderBuild(builder) };
+    if file.is_null() {
+        return Err(Error::last_os_error());
+    }
+    Ok(file)
 }
 
 /// Captures the pending native error before freeing a builder that was not
@@ -565,4 +594,43 @@ unsafe fn free_stream_builder_with_error(builder: *mut hdfsStreamBuilder) -> Err
     let error = Error::last_os_error();
     unsafe { hdfsStreamBuilderFree(builder) };
     error
+}
+
+/// Returns whether a path and its terminating NUL fit in the native
+/// allocation used by libhdfs 2.9.
+///
+/// Hadoop 2.9 through 3.2 store `strlen(path)` in a C `int` and allocate
+/// `sizeof(struct hdfsStreamBuilder) + path_len`. The struct's trailing
+/// `path[1]` holds the NUL, so the path plus its terminator must fit in the
+/// positive `int` range before either native open path is entered.
+fn path_fits_native_allocation(path_len: usize) -> bool {
+    path_len
+        .checked_add(1)
+        .is_some_and(|len_with_nul| len_with_nul <= i32::MAX as usize)
+}
+
+fn validate_native_path(path: &str) -> Result<()> {
+    if !path_fits_native_allocation(path.len()) {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "path length {} plus a terminating NUL exceeds the libhdfs native limit",
+                path.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::path_fits_native_allocation;
+
+    #[test]
+    fn test_path_fits_native_allocation() {
+        assert!(path_fits_native_allocation(0));
+        assert!(path_fits_native_allocation(i32::MAX as usize - 1));
+        assert!(!path_fits_native_allocation(i32::MAX as usize));
+        assert!(!path_fits_native_allocation(usize::MAX));
+    }
 }
