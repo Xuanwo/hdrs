@@ -261,12 +261,30 @@ impl OpenOptions {
     /// The file must be opened with write or append access in order to create
     /// a new file.
     ///
+    /// # Unsupported
+    ///
+    /// libhdfs, the native client behind this crate, has no supported atomic
+    /// no-overwrite primitive. It accepts `O_CREAT | O_EXCL` but only prints a
+    /// warning and still creates the file with overwrite semantics.
+    ///
+    /// [`OpenOptions::open`] therefore rejects `create_new(true)` with
+    /// [`ErrorKind::Unsupported`] before calling into libhdfs, and the target
+    /// path is left untouched. When the `async_file` feature is enabled,
+    /// `async_open` shares the same checks and rejects it the same way.
+    ///
+    /// `create_new` only controls exclusive creation and defaults to `false`.
+    /// Setting it never changes [`OpenOptions::create`] or
+    /// [`OpenOptions::truncate`]: callers that do not request `create_new(true)`
+    /// keep the ordinary creation behavior configured through those options.
+    ///
     /// [`.create()`]: OpenOptions::create
     /// [`.truncate()`]: OpenOptions::truncate
     ///
     /// # Examples
     ///
     /// ```no_run
+    /// use std::io::ErrorKind;
+    ///
     /// use hdrs::{Client, ClientBuilder};
     ///
     /// let fs = ClientBuilder::new("default")
@@ -274,10 +292,16 @@ impl OpenOptions {
     ///     .with_kerberos_ticket_cache_path("/tmp/krb5_111")
     ///     .connect()
     ///     .expect("client connect succeed");
-    /// let file = fs.open_file().write(true).create_new(true).open("foo.txt");
+    /// let err = fs
+    ///     .open_file()
+    ///     .write(true)
+    ///     .create_new(true)
+    ///     .open("foo.txt")
+    ///     .expect_err("create_new is unsupported");
+    /// assert_eq!(err.kind(), ErrorKind::Unsupported);
     /// ```
     pub fn create_new(&mut self, create_new: bool) -> &mut Self {
-        self.create = create_new;
+        self.create_new = create_new;
         self
     }
 
@@ -335,8 +359,8 @@ impl OpenOptions {
     ///   access rights for the file.
     /// * [`PermissionDenied`]: The user lacks permission to open one of the
     ///   directory components of the specified path.
-    /// * [`AlreadyExists`]: `create_new` was specified and the file already
-    ///   exists.
+    /// * [`Unsupported`]: `create_new` was specified, but libhdfs cannot
+    ///   create files atomically without overwriting.
     /// * [`InvalidInput`]: Invalid combinations of open options (truncate
     ///   without write access, no access mode set, incompatible integer values,
     ///   etc.).
@@ -362,11 +386,22 @@ impl OpenOptions {
     /// let file = fs.open_file().write(true).open("foo.txt");
     /// ```
     ///
-    /// [`AlreadyExists`]: io::ErrorKind::AlreadyExists
     /// [`InvalidInput`]: io::ErrorKind::InvalidInput
     /// [`NotFound`]: io::ErrorKind::NotFound
     /// [`PermissionDenied`]: io::ErrorKind::PermissionDenied
+    /// [`Unsupported`]: ErrorKind::Unsupported
     pub fn open(&self, path: &str) -> Result<File> {
+        // libhdfs accepts O_CREAT | O_EXCL but only warns and still creates the
+        // file with overwrite semantics, so the atomic no-overwrite guarantee
+        // cannot be provided. Reject the request before the native open instead
+        // of silently degrading it to `create`.
+        if self.create_new {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "create_new is not supported: libhdfs cannot create files atomically without overwriting",
+            ));
+        }
+
         let flags = libc::O_CLOEXEC | self.get_access_mode()? | self.get_creation_mode()?;
 
         debug!("open file {} with flags {}", path, flags);

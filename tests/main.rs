@@ -224,6 +224,217 @@ fn test_copy_file() -> Result<()> {
 }
 
 #[test]
+fn test_create_new_is_unsupported() -> Result<()> {
+    use std::io::{Read, Write};
+
+    let _ = env_logger::try_init();
+    dotenv::from_filename(".env").ok();
+    if env::var("HDRS_TEST").unwrap_or_default() != "on" {
+        return Ok(());
+    }
+
+    let name_node = env::var("HDRS_NAMENODE")?;
+    let work_dir = env::var("HDRS_WORKDIR").unwrap_or_default();
+    let fs = ClientBuilder::new(&name_node).connect()?;
+
+    let path = format!("{work_dir}{}", uuid::Uuid::new_v4());
+
+    // A fresh path must not be created: create_new is rejected before the native open.
+    let err = fs
+        .open_file()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    assert_eq!(
+        fs.metadata(&path).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+
+    // Ordinary create still works.
+    let mut file = fs.open_file().create(true).write(true).open(&path)?;
+    file.write_all(b"ordinary")?;
+    file.try_close()?;
+
+    // The rejected request must leave the existing file unchanged.
+    let err = fs
+        .open_file()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    let mut contents = String::new();
+    fs.open_file()
+        .read(true)
+        .open(&path)?
+        .read_to_string(&mut contents)?;
+    assert_eq!(contents, "ordinary");
+
+    // create_new(false) leaves an explicit create intact, so ordinary creation works.
+    let mut file = fs
+        .open_file()
+        .write(true)
+        .create(true)
+        .create_new(false)
+        .open(&path)?;
+    file.write_all(b"replaced")?;
+    file.try_close()?;
+    let mut contents = String::new();
+    fs.open_file()
+        .read(true)
+        .open(&path)?
+        .read_to_string(&mut contents)?;
+    assert_eq!(contents, "replaced");
+
+    fs.remove_file(&path)?;
+    Ok(())
+}
+
+#[test]
+fn test_create_new_option_independence() -> Result<()> {
+    use std::io::{Read, Write};
+
+    let _ = env_logger::try_init();
+    dotenv::from_filename(".env").ok();
+    if env::var("HDRS_TEST").unwrap_or_default() != "on" {
+        return Ok(());
+    }
+
+    let name_node = env::var("HDRS_NAMENODE")?;
+    let work_dir = env::var("HDRS_WORKDIR").unwrap_or_default();
+    let fs = ClientBuilder::new(&name_node).connect()?;
+
+    let path = format!("{work_dir}{}", uuid::Uuid::new_v4());
+    let mut fixture = fs.open_file().create(true).write(true).open(&path)?;
+    fixture.write_all(b"fixture")?;
+    fixture.try_close()?;
+
+    // create_new(false) must not clear an explicit create, so read + create
+    // still fails validation instead of opening the file.
+    assert_eq!(
+        fs.open_file()
+            .read(true)
+            .create(true)
+            .create_new(false)
+            .open(&path)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+
+    // Repeated create_new toggles keep the explicit create as well.
+    assert_eq!(
+        fs.open_file()
+            .read(true)
+            .create(true)
+            .create_new(true)
+            .create_new(false)
+            .open(&path)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+
+    // create(false) must not clear create_new, so the guarded rejection still runs.
+    assert_eq!(
+        fs.open_file()
+            .write(true)
+            .create_new(true)
+            .create(false)
+            .open(&path)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Unsupported
+    );
+
+    // Disabling create_new without an explicit create keeps a read-only open valid.
+    let mut contents = String::new();
+    fs.open_file()
+        .read(true)
+        .create_new(true)
+        .create_new(false)
+        .open(&path)?
+        .read_to_string(&mut contents)?;
+    assert_eq!(contents, "fixture");
+
+    // Defaults: no access mode is invalid, and read alone opens the fixture.
+    assert_eq!(
+        fs.open_file().open(&path).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert!(fs.open_file().read(true).open(&path).is_ok());
+
+    fs.remove_file(&path)?;
+    Ok(())
+}
+
+#[cfg(feature = "async_file")]
+#[tokio::test]
+async fn test_async_create_new_is_unsupported() -> Result<()> {
+    use futures::AsyncWriteExt;
+
+    let _ = env_logger::try_init();
+    dotenv::from_filename(".env").ok();
+    if env::var("HDRS_TEST").unwrap_or_default() != "on" {
+        return Ok(());
+    }
+
+    let name_node = env::var("HDRS_NAMENODE")?;
+    let work_dir = env::var("HDRS_WORKDIR").unwrap_or_default();
+    let fs = ClientBuilder::new(&name_node).connect()?;
+
+    let path = format!("{work_dir}{}", uuid::Uuid::new_v4());
+
+    let err = fs
+        .open_file()
+        .write(true)
+        .create_new(true)
+        .async_open(&path)
+        .await
+        .err()
+        .expect("create_new must be rejected");
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    assert_eq!(
+        fs.metadata(&path).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+
+    let mut file = fs
+        .open_file()
+        .create(true)
+        .write(true)
+        .async_open(&path)
+        .await?;
+    file.write_all(b"fixture").await?;
+    file.close().await?;
+
+    // The async path shares the options: create_new(false) keeps explicit create.
+    let err = fs
+        .open_file()
+        .read(true)
+        .create(true)
+        .create_new(false)
+        .async_open(&path)
+        .await
+        .err()
+        .expect("read + create must fail validation");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+    // Disabling create_new without an explicit create keeps a read-only open valid.
+    fs.open_file()
+        .read(true)
+        .create_new(true)
+        .create_new(false)
+        .async_open(&path)
+        .await?;
+
+    fs.remove_file(&path)?;
+    Ok(())
+}
+
+#[test]
 fn test_file() -> Result<()> {
     use std::io::{Read, Seek, SeekFrom, Write};
 
